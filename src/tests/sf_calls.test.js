@@ -398,7 +398,7 @@ test('Test setPreferences function', () => {
       suppressReadOnly: true,
       suppressAudit: false,
       textEmptyString: true,
-      checkboxDefault: false,
+      checkboxDefaultFalse: false,
       attemptSFValues: true,
     },
     indexes: {
@@ -1274,7 +1274,7 @@ const buildTablePrefs = {
     textEmptyString: false,
     suppressReadOnly: false,
     suppressAudit: false,
-    checkboxDefault: false,
+    checkboxDefaultFalse: false,
   },
 };
 
@@ -1313,6 +1313,82 @@ const makeTableMock = (tableName) => ({
   string: jest.fn().mockReturnValue(makeColumnMock()),
   text: jest.fn().mockReturnValue(makeColumnMock()),
   time: jest.fn().mockReturnValue(makeColumnMock()),
+});
+
+test.each([
+  [true, true, null, false],
+  [true, true, 'null', false],
+  [true, false, null, null],
+  [true, true, true, true],
+  [true, true, false, false],
+])('Test buildTable checkbox default: attempt=%s preference=%s SF=%p', (attemptSFValues, checkboxDefaultFalse, sfDefault, expected) => {
+  const buildTable = sfcalls.__get__('buildTable');
+  sfcalls.setPreferences({
+    ...buildTablePrefs,
+    defaults: { ...buildTablePrefs.defaults, attemptSFValues, checkboxDefaultFalse },
+  });
+  sfcalls.__set__('proposedSchema', {
+    TestObject: {
+      Checkbox: {
+        name: 'Checkbox', type: 'boolean', size: 0, defaultValue: sfDefault, externalId: false,
+      },
+    },
+  });
+
+  const table = makeTableMock('TestObject');
+  buildTable(table, pgDbStub);
+
+  expect(table.boolean).toHaveBeenCalledWith('Checkbox');
+  expect(table.boolean.mock.results[0].value.defaultTo).toHaveBeenCalledWith(expected);
+});
+
+test('Test buildTable does not write defaults when attemptSFValues is disabled', () => {
+  const buildTable = sfcalls.__get__('buildTable');
+  sfcalls.setPreferences({
+    ...buildTablePrefs,
+    defaults: { ...buildTablePrefs.defaults, checkboxDefaultFalse: true },
+  });
+  sfcalls.__set__('proposedSchema', {
+    TestObject: {
+      Checkbox: {
+        name: 'Checkbox', type: 'boolean', size: 0, defaultValue: null, externalId: false,
+      },
+    },
+  });
+
+  const table = makeTableMock('TestObject');
+  buildTable(table, pgDbStub);
+
+  expect(table.boolean.mock.results[0].value.defaultTo).not.toHaveBeenCalled();
+});
+
+test('Test buildTable checkbox preference produces default false in PostgreSQL DDL', async () => {
+  const buildTable = sfcalls.__get__('buildTable');
+  sfcalls.setPreferences({
+    ...buildTablePrefs,
+    defaults: {
+      ...buildTablePrefs.defaults,
+      attemptSFValues: true,
+      checkboxDefaultFalse: true,
+    },
+  });
+  sfcalls.__set__('proposedSchema', {
+    TestObject: {
+      Checkbox: {
+        name: 'Checkbox', type: 'boolean', size: 0, defaultValue: null, externalId: false,
+      },
+    },
+  });
+  const db = jest.requireActual('knex')({ client: 'pg' });
+  try {
+    const result = await db.schema
+      .createTable('TestObject', (table) => buildTable(table, db))
+      .generateDdlCommands();
+    // Knex renders false as the PostgreSQL boolean input literal '0'.
+    expect(result.sql[0].sql).toMatch(/"Checkbox" boolean default '0'/i);
+  } finally {
+    await db.destroy();
+  }
 });
 
 test('Test buildTable invokes the correct column method for each field type', () => {
