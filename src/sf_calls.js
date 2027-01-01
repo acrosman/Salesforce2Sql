@@ -472,7 +472,7 @@ const buildTable = (table, db) => {
     }
 
     // For checkbox fields, set a default of false instead of null when pref set.
-    if (preferences.defaults.checkboxDefault && fieldType === 'boolean') {
+    if (preferences.defaults.checkboxDefaultFalse && fieldType === 'boolean') {
       if (defaultValue === 'null' || defaultValue === null) {
         defaultValue = false;
       }
