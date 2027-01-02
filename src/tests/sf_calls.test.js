@@ -1,4 +1,6 @@
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const electron = require('electron');
 const jsforce = require('jsforce');
 const oauth = require('../sf_oauth');
@@ -1286,6 +1288,91 @@ const resetTypeResolver = () => {
   typeResolverBases.picklist = 'enum';
   typeResolverBases.reference = 'reference';
 };
+
+describe('save_ddl_sql', () => {
+  let outputDir;
+  let restoreKnex;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'salesforce2sql-ddl-'));
+    restoreKnex = sfcalls.__set__('knex', jest.requireActual('knex'));
+    sfcalls.setwindow(electron.mainWindow);
+    sfcalls.setPreferences({
+      ...buildTablePrefs,
+      indexes: { ...buildTablePrefs.indexes, externalIds: true },
+    });
+    const externalId = (name) => ({
+      name, type: 'string', size: 40, externalId: true,
+    });
+    sfcalls.__set__('proposedSchema', {
+      Account: {
+        Source_Key__c: externalId('Source_Key__c'),
+        Legacy_Key__c: externalId('Legacy_Key__c'),
+      },
+      Contact: {
+        Name: {
+          name: 'Name', type: 'string', size: 40, externalId: false,
+        },
+      },
+    });
+  });
+
+  afterEach(() => {
+    restoreKnex();
+    fs.rmSync(outputDir, { recursive: true, force: true });
+  });
+
+  test.each([
+    ['mysql', 'alter table `Account` add index `{name}`(`{column}`)'],
+    ['postgres', 'create index "{name}" on "Account" ("{column}")'],
+    ['sqlite3', 'create index `{name}` on `Account` (`{column}`)'],
+  ])('writes all %s table and index statements in order', async (client, indexTemplate) => {
+    const filePath = path.join(outputDir, 'schema');
+    electron.dialog.showSaveDialog.mockResolvedValueOnce({ filePath, canceled: false });
+
+    await sfcalls.handlers.save_ddl_sql(null, { type: client });
+
+    const sql = fs.readFileSync(`${filePath}.sql`, 'utf8');
+    const indexFor = (column) => indexTemplate
+      .replace('{name}', `Account_${column}`)
+      .replace('{column}', column);
+    expect(sql.split(';\n')).toEqual([
+      expect.stringMatching(/^create table [`"]Account[`"]/i),
+      indexFor('Source_Key__c'),
+      indexFor('Legacy_Key__c'),
+      expect.stringMatching(/^create table [`"]Contact[`"]/i),
+      '',
+    ]);
+  });
+
+  test('does not write or log an error when the save dialog is canceled', async () => {
+    electron.dialog.showSaveDialog.mockResolvedValueOnce(electron.mockDialogSaveCanceled);
+
+    await sfcalls.handlers.save_ddl_sql(null, { type: 'sqlite3' });
+
+    expect(fs.readdirSync(outputDir)).toEqual([]);
+    expect(electron.mainWindow.webContents.send).not.toHaveBeenCalled();
+  });
+
+  test('reports a file write error through the app log', async () => {
+    electron.dialog.showSaveDialog.mockResolvedValueOnce({
+      filePath: path.join(outputDir, 'missing', 'schema.sql'),
+      canceled: false,
+    });
+
+    await sfcalls.handlers.save_ddl_sql(null, { type: 'sqlite3' });
+
+    expect(electron.mainWindow.webContents.send).toHaveBeenCalledWith(
+      'log_message',
+      expect.objectContaining({
+        sender: 'SQL File',
+        channel: 'Error',
+        message: expect.stringContaining('ENOENT'),
+      }),
+    );
+  });
+});
 
 // Stands in for a knex instance on a dialect that restricts values with checkIn().
 const pgDbStub = { client: { dialect: 'postgresql' } };
