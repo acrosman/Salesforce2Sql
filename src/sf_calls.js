@@ -737,37 +737,37 @@ const validateConnection = (knexDb) => knexDb.raw('SELECT 1 AS isUp');
  * Save the current database schema to an SQL file.
  * @param {*} settings Current database connection settings.
  */
-const saveSchemaToSql = (settings) => {
-  const db = createKnexConnection(settings);
-  const tables = Object.getOwnPropertyNames(proposedSchema);
-
-  // Simple callback used to generate the DDL statements.
-  const createDbTable = (schema, table) => schema
-    .createTable(table, (tableBuilder) => buildTable(tableBuilder, db))
-    .generateDdlCommands();
-
+const saveSchemaToSql = async (settings) => {
   const dialogOptions = {
     title: 'Save SQL File',
     message: 'Create File',
   };
-  dialog.showSaveDialog(mainWindow, dialogOptions).then((response) => {
-    let fileName = response.filePath;
 
+  try {
+    const response = await dialog.showSaveDialog(mainWindow, dialogOptions);
+    if (response.canceled) { return; }
+
+    let fileName = response.filePath;
     if (path.extname(fileName).toLowerCase() !== '.sql') {
       fileName = `${fileName}.sql`;
     }
 
-    const writeStream = fs.createWriteStream(fileName);
-    writeStream.on('error', (err) => {
-      logMessage('SQL File', 'Error', `Error saving to file ${err}`);
+    // Compile offline and keep all commands in order, including separate index DDL.
+    const db = knex({ client: settings.type, useNullAsDefault: true });
+    const { schema } = db;
+    const tables = Object.getOwnPropertyNames(proposedSchema);
+    tables.forEach((table) => {
+      schema.createTable(table, (tableBuilder) => buildTable(tableBuilder, db));
     });
-    for (let i = 0; i < tables.length; i += 1) {
-      createDbTable(db.schema, tables[i]).then((result) => {
-        logMessage('Schema Save', 'Info', `Created DDL statements for ${tables[i]}`);
-        writeStream.write(`${result.sql[0].sql};\n`);
-      });
-    }
-  });
+
+    const sql = schema.toSQL().map((statement) => `${statement.sql};\n`).join('');
+    await fs.promises.writeFile(fileName, sql);
+    tables.forEach((table) => {
+      logMessage('Schema Save', 'Info', `Created DDL statements for ${table}`);
+    });
+  } catch (err) {
+    logMessage('SQL File', 'Error', `Error saving to file ${err}`);
+  }
 };
 
 /**
@@ -1194,9 +1194,7 @@ const handlers = {
   /**
    * Save the current schema to a SQL file.
    */
-  save_ddl_sql: (event, args) => {
-    saveSchemaToSql(args);
-  },
+  save_ddl_sql: (event, args) => saveSchemaToSql(args),
   /**
    * Select Sqlite3 file location.
    */
