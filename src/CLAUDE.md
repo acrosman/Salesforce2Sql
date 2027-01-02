@@ -11,6 +11,7 @@
 
 - Login supports two modes: username/password (`sfPasswordLogin`) and OAuth (`sfOAuthLogin` → `sf_oauth.attemptLogin`). The OAuth flow opens the system browser and receives the code on `http://localhost:<port>/callback`. The default port is 3835, shared with ElectronForce so one External Client App works for both.
 - Salesforce field types map to Knex column builders through `typeResolverBases` in `constants.js`, not directly to SQL types. `buildFields` filters fields (read-only and audit suppression), and `buildTable` applies the types along with the preference-driven rules for picklists, lookups, indexes, and defaults.
+- `buildDatabase` builds tables through a queue (`buildTables`) with at most `maxBuildConnections` workers, or one for SQLite. Keep the pool size matched to the worker count, and make sure every path still sends `response_db_generated`, or the loading spinner never stops.
 - `standardObjectsByFeature`, `indicatorObjects`, and `indicatorNamespaces` in `constants.js` drive org-type sniffing and object recommendations.
 
 ## Tests (`src/tests/`)

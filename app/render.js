@@ -709,7 +709,8 @@ const displayDraftSchema = (orgId, schema) => {
 const handleDatabaseFinish = (data) => {
   // Check each table to see if it succeeded
   const hasResponses = Object.prototype.hasOwnProperty.call(data, 'response');
-  let fullSuccess = true;
+  // When the build itself fails there are no tables to check.
+  let fullSuccess = data.status !== false;
   let hasFailure = false;
   let fullFailure = !hasResponses;
   const tables = Object.getOwnPropertyNames(data.responses);
