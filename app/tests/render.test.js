@@ -506,6 +506,13 @@ test('response_db_generated full failure updates message to all-failed text', ()
     .toEqual('Error creating database tables, all tables failed');
 });
 
+test('response_db_generated connection failure does not report success', () => {
+  const cb = getReceiveCallback('response_db_generated');
+  cb({ status: false, message: 'Database creation failed: refused', responses: {} });
+  expect(document.getElementById('results-message-only').innerText)
+    .toEqual('Error creating database tables, all tables failed');
+});
+
 test('response_db_generated partial success updates message with some-tables-had-error text', () => {
   const cb = getReceiveCallback('response_db_generated');
   cb({ response: {}, responses: { Account: true, Contact: false } });

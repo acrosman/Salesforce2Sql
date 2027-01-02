@@ -770,103 +770,199 @@ const saveSchemaToSql = (settings) => {
   });
 };
 
+// The most tables to build at once, which is also the connection pool size. Opening
+// a connection per table can overwhelm the database server.
+const maxBuildConnections = 10;
+
+// Error codes that mean the server turned a new connection away, so nothing was run.
+const connectionRefusedCodes = [
+  'ECONNREFUSED',
+  'ER_CON_COUNT_ERROR',
+  'ER_TOO_MANY_USER_CONNECTIONS',
+  'ER_USER_LIMIT_REACHED',
+  '53300', // Postgres too_many_connections.
+];
+
 /**
- * Builds the actual database from generated schema.
- * @param {*} settings Database connection settings.
+ * Checks if an error means a connection could not be opened, as opposed to a
+ * statement failing. Work that failed this way never started, so it can be retried.
+ * @param {*} err the error to check.
+ * @returns {Boolean} true when no connection was available.
  */
-const buildDatabase = (settings) => {
+const isConnectionRefused = (err) => connectionRefusedCodes.includes(err.code)
+  || err.syscall === 'connect'
+  || err.name === 'KnexTimeoutError';
+
+/**
+ * Creates a single table, adjusting the proposed schema if its rows are too big.
+ * @param {*} db The knex instance to create the table with.
+ * @param {String} table The name of the table to create.
+ * @returns {Promise<Boolean>} true if the table was created. Rejects only when no
+ *  connection was available.
+ */
+const createTable = (db, table) => db.schema
+  .createTable(table, (tableBuilder) => buildTable(tableBuilder, db))
+  .then(() => true)
+  .catch((err) => {
+    if (isConnectionRefused(err)) {
+      throw err;
+    }
+
+    // If the row is too big, replace all varchar (except ref fields) with text and try again.
+    if (err.code === 'ER_TOO_BIG_ROWSIZE') {
+      let changed = false;
+      const tableFields = Object.getOwnPropertyNames(proposedSchema[table]);
+      for (let i = 0; i < tableFields.length; i += 1) {
+        if (resolveFieldType(proposedSchema[table][tableFields[i]].type) === 'string') {
+          proposedSchema[table][tableFields[i]].type = 'text';
+          changed = true;
+        }
+      }
+      // If we updated the schema, try again.
+      if (changed) {
+        logMessage('Database Create', 'Warning', `Proposed ${table} schema had too many string fields for your database. All strings will be text fields instead.`);
+        return createTable(db, table);
+      }
+      logMessage('Database Create', 'Error', `Unable to create table: ${table}. There are too many columns for the database engine even after converting all text fields to use text storage. \nError ${err.errno}(${err.code}) creating table: ${err.message}. Full statement:\n ${err.sql}`);
+      return false;
+    }
+
+    if (err.code === 'ER_TOO_MANY_KEYS') {
+      logMessage('Database Create', 'Warning', `Error ${err.errno}(${err.code}) adding keys to ${table}. Table was created but some desired indexes may be missing.`);
+      return true;
+    }
+
+    logMessage('Database Create', 'Error', `Error ${err.errno}(${err.code}) creating table ${table}: ${err.message}. Full statement: \n ${err.sql}`);
+    return false;
+  });
+
+/**
+ * Creates a single table, first dropping any existing version if requested.
+ * @param {*} db The knex instance to create the table with.
+ * @param {String} table The name of the table to create.
+ * @param {Boolean} overwrite True to drop an existing table.
+ * @returns {Promise<Boolean>} true if the table was created. Rejects only when no
+ *  connection was available.
+ */
+const replaceTable = (db, table, overwrite) => {
+  if (!overwrite) {
+    return createTable(db, table);
+  }
+  return db.schema.dropTableIfExists(table).then(
+    () => createTable(db, table),
+    (err) => {
+      if (isConnectionRefused(err)) {
+        throw err;
+      }
+      logMessage('Database', 'Error', `Error dropping existing table ${table}: ${err.message || err.code}`);
+      return false;
+    },
+  );
+};
+
+/**
+ * Builds a list of tables using a limited number of workers. Each worker uses one
+ * connection, and finishes a table before starting the next, so tables wait in the
+ * queue instead of timing out waiting on the connection pool. When the server
+ * refuses a connection the worker stops and leaves its table to the others, which
+ * reduces the number of connections to what the server allows.
+ * @param {*} db The knex instance to create the tables with.
+ * @param {Array} tables The names of the tables to create.
+ * @param {Number} workerCount The number of tables to build at once.
+ * @param {Boolean} overwrite True to drop existing tables.
+ * @returns {Promise<Object>} true or false for every table, by name.
+ */
+const buildTables = (db, tables, workerCount, overwrite) => {
+  const queue = [...tables];
+  const tableStatuses = {};
+  let activeWorkers = Math.min(workerCount, tables.length);
+
+  const recordStatus = (table, status) => {
+    tableStatuses[table] = status;
+    updateLoader(`Creating ${tables.length} tables, ${Object.getOwnPropertyNames(tableStatuses).length} complete`);
+  };
+
+  const runWorker = (isRetry = false) => {
+    if (queue.length === 0) {
+      activeWorkers -= 1;
+      return Promise.resolve();
+    }
+
+    const table = queue.shift();
+    return replaceTable(db, table, overwrite).then(
+      (status) => {
+        recordStatus(table, status);
+        return runWorker();
+      },
+      (err) => {
+        const reason = err.message || err.code;
+        queue.unshift(table);
+
+        // The remaining workers will pick up the table.
+        if (activeWorkers > 1) {
+          activeWorkers -= 1;
+          logMessage('Database', 'Warning', `Unable to open a connection for ${table}: ${reason}. Continuing with ${activeWorkers} at a time.`);
+          return undefined;
+        }
+
+        // The last worker tries again, since others may have just freed a connection.
+        if (!isRetry) {
+          return runWorker(true);
+        }
+
+        logMessage('Database', 'Error', `Unable to connect to the database: ${reason}. Tables not created: ${queue.join(', ')}`);
+        queue.splice(0).forEach((name) => recordStatus(name, false));
+        return undefined;
+      },
+    );
+  };
+
+  const workers = Array.from({ length: activeWorkers }, () => runWorker());
+  return Promise.all(workers).then(() => tableStatuses);
+};
+
+/**
+ * Builds the actual database from generated schema. Always sends
+ * response_db_generated when done, so the interface never waits on a failed build.
+ * @param {*} settings Database connection settings.
+ * @returns {Promise} settles after the interface is notified and connections are closed.
+ */
+const buildDatabase = async (settings) => {
   // Get the collection of tables we're about to create.
   const tables = Object.getOwnPropertyNames(proposedSchema);
 
-  // Set the connection pool size to be as large as number of tables.
-  settings.pool = tables.length;
-  // Setup Database Connection
-  const db = createKnexConnection(settings);
+  // SQLite allows one writer at a time, so more connections only cause conflicts.
+  const pool = settings.type === 'sqlite3' ? 1 : maxBuildConnections;
+  let db;
 
-  // Helper to keep one line of logic for creating the tables.
-  const tableStatuses = {};
-  const createDbTable = (schema, table) => schema
-    .createTable(table, (tableBuilder) => buildTable(tableBuilder, db))
-    .then(() => {
-      tableStatuses[table] = true;
-      if (Object.getOwnPropertyNames(tableStatuses).length === tables.length) {
-        mainWindow.webContents.send('response_db_generated', {
-          status: true,
-          message: 'Database created',
-          responses: tableStatuses,
-        });
-      } else {
-        updateLoader(`Creating ${tables.length} tables, ${Object.getOwnPropertyNames(tableStatuses).length} complete`);
-      }
-    })
-    .catch((err) => {
-      // If the row is too big, replace all varchar (except ref fields) with text and try again.
-      if (err.code === 'ER_TOO_BIG_ROWSIZE') {
-        let changed = false;
-        const tableFields = Object.getOwnPropertyNames(proposedSchema[table]);
-        for (let i = 0; i < tableFields.length; i += 1) {
-          if (resolveFieldType(proposedSchema[table][tableFields[i]].type) === 'string') {
-            proposedSchema[table][tableFields[i]].type = 'text';
-            changed = true;
-          }
-        }
-        // If we updated the schema, try again.
-        if (changed) {
-          logMessage('Database Create', 'Warning', `Proposed ${table} schema had too many string fields for your database. All strings will be text fields instead.`);
-          createDbTable(schema, table);
-        } else {
-          logMessage('Database Create', 'Error', `Unable to create table: ${table}. There are too many columns for the database engine even after converting all text fields to use text storage. \nError ${err.errno}(${err.code}) creating table: ${err.message}. Full statement:\n ${err.sql}`);
-          tableStatuses[table] = false;
-          updateLoader(`Creating ${tables.length} tables, ${Object.getOwnPropertyNames(tableStatuses).length} complete`);
-        }
-      } else if (err.code === 'ER_TOO_MANY_KEYS') {
-        logMessage('Database Create', 'Warning', `Error ${err.errno}(${err.code}) adding keys to ${table}. Table was created but some desired indexes may be missing.`);
-        tableStatuses[table] = true;
-        updateLoader(`Creating ${tables.length} tables, ${Object.getOwnPropertyNames(tableStatuses).length} complete`);
-      } else {
-        logMessage('Database Create', 'Error', `Error ${err.errno}(${err.code}) creating table: ${err.message}.Full statement: \n ${err.sql}`);
-        tableStatuses[table] = false;
-        updateLoader(`Creating ${tables.length} tables, ${Object.getOwnPropertyNames(tableStatuses).length} complete`);
-      }
-      if (Object.getOwnPropertyNames(tableStatuses).length === tables.length) {
-        mainWindow.webContents.send('response_db_generated', {
-          status: true,
-          message: 'Database created',
-          responses: tableStatuses,
-        });
-      }
-      return err;
-    });
-
-  // If we have a valid connection, let's give this a try
-  validateConnection(db).then(() => {
+  try {
+    db = createKnexConnection({ ...settings, pool });
+    // If we have a valid connection, let's give this a try
+    await validateConnection(db);
     updateLoader(`Creating ${tables.length} tables`);
-
-    const dropCallback = (tableName, err) => {
-      if (err) {
-        logMessage('Database', 'Error', `Error dropping existing table ${err}`);
-      } else {
-        updateLoader(`Creating ${tables.length} tables: deleted ${tableName}`);
-        createDbTable(db.schema, tableName);
-      }
-    };
-
-    for (let i = 0; i < tables.length; i += 1) {
-      if (settings.overwrite) {
-        db.schema.dropTableIfExists(tables[i])
-          .asCallback((err) => { dropCallback(tables[i], err); });
-      } else {
-        createDbTable(db.schema, tables[i]);
-      }
-    }
-  }).catch((err) => {
-    logMessage('Database', 'Error', `Error connecting to database: ${err}`);
+    const responses = await buildTables(db, tables, pool, settings.overwrite);
+    mainWindow.webContents.send('response_db_generated', {
+      status: true,
+      message: 'Database created',
+      responses,
+    });
+  } catch (err) {
+    const reason = err.message ? err : err.code;
+    logMessage('Database', 'Error', `Error connecting to database: ${reason}`);
     mainWindow.webContents.send('response_db_generated', {
       status: false,
-      message: `Database creation failed: ${err}`,
+      message: `Database creation failed: ${reason}`,
       responses: {},
     });
-  });
+  }
+
+  if (db) {
+    try {
+      await db.destroy();
+    } catch (err) {
+      logMessage('Database', 'Warning', `Error closing database connections: ${err.message}`);
+    }
+  }
 };
 
 /**

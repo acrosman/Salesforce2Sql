@@ -1684,7 +1684,7 @@ test('Test buildDatabase success path sends response_db_generated', async () => 
   });
 
   const mockSchema = { createTable: jest.fn().mockResolvedValue(true) };
-  const mockDb = { schema: mockSchema };
+  const mockDb = { schema: mockSchema, destroy: jest.fn().mockResolvedValue() };
   sfcalls.__set__('createKnexConnection', jest.fn().mockReturnValue(mockDb));
   sfcalls.__set__('validateConnection', jest.fn().mockResolvedValue([{ isUp: 1 }]));
 
@@ -1730,7 +1730,7 @@ test('Test buildDatabase ER_TOO_BIG_ROWSIZE retry converts string fields and suc
     .mockRejectedValueOnce(rowsizeError)
     .mockResolvedValueOnce(true);
   const mockSchema = { createTable: createTableMock };
-  const mockDb = { schema: mockSchema };
+  const mockDb = { schema: mockSchema, destroy: jest.fn().mockResolvedValue() };
   sfcalls.__set__('createKnexConnection', jest.fn().mockReturnValue(mockDb));
   sfcalls.__set__('validateConnection', jest.fn().mockResolvedValue([{ isUp: 1 }]));
 
@@ -1781,7 +1781,7 @@ test('Test buildDatabase ER_TOO_MANY_KEYS marks table success and sends response
     code: 'ER_TOO_MANY_KEYS', message: 'Too many keys', errno: 1069, sql: '',
   };
   const mockSchema = { createTable: jest.fn().mockRejectedValue(tooManyKeysError) };
-  const mockDb = { schema: mockSchema };
+  const mockDb = { schema: mockSchema, destroy: jest.fn().mockResolvedValue() };
   sfcalls.__set__('createKnexConnection', jest.fn().mockReturnValue(mockDb));
   sfcalls.__set__('validateConnection', jest.fn().mockResolvedValue([{ isUp: 1 }]));
 
@@ -1817,7 +1817,7 @@ test('Test buildDatabase connection failure sends response_db_generated with sta
     },
   });
 
-  const mockDb = { schema: {} };
+  const mockDb = { schema: {}, destroy: jest.fn().mockResolvedValue() };
   sfcalls.__set__('createKnexConnection', jest.fn().mockReturnValue(mockDb));
   sfcalls.__set__('validateConnection', jest.fn().mockRejectedValue(new Error('connection refused')));
 
@@ -1835,6 +1835,150 @@ test('Test buildDatabase connection failure sends response_db_generated with sta
       status: false,
       message: expect.stringContaining('connection refused'),
     }),
+  );
+});
+
+/**
+ * Runs buildDatabase against a stubbed knex instance and collects what it sent.
+ * @param {Object} schema stub for db.schema.
+ * @param {Array} tables names of the tables to put in the proposed schema.
+ * @param {Object} settings connection settings to add to the defaults.
+ * @returns {Object} the finish messages, error log messages, pool size, and db stub.
+ */
+const runBuild = async (schema, tables, settings = {}) => {
+  jest.clearAllMocks();
+  sfcalls.setwindow(electron.mainWindow);
+  sfcalls.setPreferences(buildTablePrefs);
+  sfcalls.__set__('proposedSchema', Object.fromEntries(tables.map((name) => [name, {}])));
+  const db = { schema, destroy: jest.fn().mockResolvedValue() };
+  const createConnection = jest.fn().mockReturnValue(db);
+  sfcalls.__set__('createKnexConnection', createConnection);
+  sfcalls.__set__('validateConnection', jest.fn().mockResolvedValue([{ isUp: 1 }]));
+
+  await sfcalls.__get__('buildDatabase')({ type: 'mysql', ...settings });
+
+  const sent = electron.mainWindow.webContents.send.mock.calls;
+  return {
+    db,
+    pool: createConnection.mock.calls[0][0].pool,
+    finished: sent.filter(([channel]) => channel === 'response_db_generated').map(([, data]) => data),
+    errors: sent.filter(([channel, data]) => channel === 'log_message' && data.channel === 'Error')
+      .map(([, data]) => data.message),
+  };
+};
+
+/**
+ * Creates the error a database driver raises when the server refuses a connection.
+ * @returns {Error} the refused connection error.
+ */
+const refusedError = () => Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', syscall: 'connect' });
+
+const manyTables = Array.from({ length: 25 }, (_, i) => `Table${i}`);
+
+test('Test buildDatabase finishes and names the table when a drop fails', async () => {
+  const schema = {
+    dropTableIfExists: jest.fn((table) => (table === 'Contact'
+      ? Promise.reject(new Error('access denied')) : Promise.resolve())),
+    createTable: jest.fn().mockResolvedValue(true),
+  };
+  const result = await runBuild(schema, ['Account', 'Contact', 'Lead'], { overwrite: true });
+
+  expect(result.finished).toHaveLength(1);
+  expect(result.finished[0].responses).toEqual({ Account: true, Contact: false, Lead: true });
+  expect(result.errors).toEqual(['Error dropping existing table Contact: access denied']);
+  expect(schema.createTable).toHaveBeenCalledTimes(2);
+  expect(result.db.destroy).toHaveBeenCalledTimes(1);
+});
+
+test('Test buildDatabase names the table when a create fails', async () => {
+  const schema = { createTable: jest.fn().mockRejectedValue(new Error('no permission')) };
+  const result = await runBuild(schema, ['Account']);
+
+  expect(result.finished[0].responses).toEqual({ Account: false });
+  expect(result.errors[0]).toContain('creating table Account: no permission');
+});
+
+test.each([['mysql', 10], ['postgres', 10], ['sqlite3', 1]])('Test buildDatabase on %s builds at most %i tables at once', async (type, limit) => {
+  let running = 0;
+  let peak = 0;
+  const schema = {
+    createTable: jest.fn(async () => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await new Promise((resolve) => { setImmediate(resolve); });
+      running -= 1;
+    }),
+  };
+  const result = await runBuild(schema, manyTables, { type });
+
+  expect(result.pool).toBe(limit);
+  expect(peak).toBe(limit);
+  expect(Object.keys(result.finished[0].responses)).toHaveLength(manyTables.length);
+  expect(Object.values(result.finished[0].responses).every(Boolean)).toBe(true);
+});
+
+test('Test buildDatabase completes when the server allows fewer connections than workers', async () => {
+  let running = 0;
+  const schema = {
+    createTable: jest.fn(async () => {
+      if (running >= 3) { throw refusedError(); }
+      running += 1;
+      await new Promise((resolve) => { setImmediate(resolve); });
+      running -= 1;
+    }),
+  };
+  const result = await runBuild(schema, manyTables);
+
+  expect(Object.keys(result.finished[0].responses)).toHaveLength(manyTables.length);
+  expect(Object.values(result.finished[0].responses).every(Boolean)).toBe(true);
+  expect(result.errors).toEqual([]);
+});
+
+test('Test buildDatabase retries a refused table after the other workers have finished', async () => {
+  let attempts = 0;
+  const schema = {
+    createTable: jest.fn(async (table) => {
+      if (table === 'Contact') {
+        attempts += 1;
+        if (attempts === 1) {
+          await new Promise((resolve) => { setImmediate(resolve); });
+          throw refusedError();
+        }
+      }
+    }),
+  };
+  const result = await runBuild(schema, ['Account', 'Contact']);
+
+  expect(attempts).toBe(2);
+  expect(result.finished[0].responses).toEqual({ Account: true, Contact: true });
+});
+
+test('Test buildDatabase gives up and names every table when the server is lost', async () => {
+  const schema = {
+    dropTableIfExists: jest.fn().mockImplementation(() => Promise.reject(refusedError())),
+    createTable: jest.fn(),
+  };
+  const result = await runBuild(schema, manyTables, { overwrite: true });
+
+  expect(result.finished).toHaveLength(1);
+  expect(Object.keys(result.finished[0].responses).sort()).toEqual([...manyTables].sort());
+  expect(Object.values(result.finished[0].responses).some(Boolean)).toBe(false);
+  expect(result.errors).toHaveLength(1);
+  manyTables.forEach((table) => expect(result.errors[0]).toContain(table));
+  expect(schema.createTable).not.toHaveBeenCalled();
+});
+
+test('Test buildDatabase reports a failure when the connection cannot be created', async () => {
+  jest.clearAllMocks();
+  sfcalls.setwindow(electron.mainWindow);
+  sfcalls.__set__('proposedSchema', { Account: {} });
+  sfcalls.__set__('createKnexConnection', jest.fn(() => { throw new Error('missing driver'); }));
+
+  await sfcalls.__get__('buildDatabase')({ type: 'mysql' });
+
+  expect(electron.mainWindow.webContents.send).toHaveBeenCalledWith(
+    'response_db_generated',
+    expect.objectContaining({ status: false, message: expect.stringContaining('missing driver') }),
   );
 });
 
